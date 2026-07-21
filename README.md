@@ -52,6 +52,40 @@ python qbank.py --db /path/to/my.db list
 export QBANK_DB=/path/to/my.db
 ```
 
+## The answer pipeline (optional)
+
+`pipeline.py` is a separate, three-stage "assembly line" that turns a
+question into a polished draft — research it, reason over it, then write it
+in your voice:
+
+```
+[ question ] → Perplexity Sonar → OpenAI o3-mini → GPT-4o → [ final answer ]
+                (live cited facts)  (rigour + edge cases)  (your voice)
+```
+
+It needs two paid API keys:
+
+```bash
+export PERPLEXITY_API_KEY=pplx-...     # https://www.perplexity.ai/settings/api
+export OPENAI_API_KEY=sk-...           # https://platform.openai.com/api-keys
+```
+
+Then:
+
+```bash
+python pipeline.py "When does Tencent go ex-dividend this year?"
+python pipeline.py "Hong Kong stamp duty" --mode questions   # generate questions instead
+python pipeline.py --qid 3                                    # draft a reply to a saved question
+python pipeline.py --qid 3 --save                             # ...and store it as the answer
+python pipeline.py "..." --verbose                            # show each stage's output
+```
+
+- **Your voice** lives in `style.md` next to the script — paste real samples
+  of your own writing there and stage 3 will mimic them.
+- **Swap models** by editing the constants at the top of `pipeline.py`
+  (`RESEARCH_MODEL` / `REASONING_MODEL` / `STYLE_MODEL`).
+- No pip installs — it uses only the Python standard library.
+
 ## Running the tests
 
 ```bash
