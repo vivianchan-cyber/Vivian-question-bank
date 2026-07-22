@@ -54,14 +54,20 @@ export QBANK_DB=/path/to/my.db
 
 ## The answer pipeline (optional)
 
-`pipeline.py` is a separate, three-stage "assembly line" that turns a
-question into a polished draft — research it, reason over it, then write it
-in your voice:
+`pipeline.py` is a separate, two-stage "assembly line" that turns a
+question into a polished draft — research it, then reason over it and write
+it in your voice:
 
 ```
-[ question ] → Perplexity Sonar → OpenAI o3-mini → GPT-4o → [ final answer ]
-                (live cited facts)  (rigour + edge cases)  (your voice)
+[ question ] → Perplexity Sonar → OpenAI GPT-5.6 → [ final answer + Sources ]
+                (live facts +        (reasons AND writes
+                 sources, kept        in your voice — a
+                 separate)            unified model does both)
 ```
+
+Why two stages? Current OpenAI GPT-5.6 models are *unified* — one model
+reasons rigorously **and** writes well — so a separate "reasoning" and
+"style" model is no longer needed.
 
 It needs two paid API keys:
 
@@ -70,10 +76,23 @@ export PERPLEXITY_API_KEY=pplx-...     # https://www.perplexity.ai/settings/api
 export OPENAI_API_KEY=sk-...           # https://platform.openai.com/api-keys
 ```
 
+Everything else is configured through environment variables (these are the
+defaults — override any of them, nothing is hard-coded):
+
+```bash
+export PERPLEXITY_MODEL=sonar-pro      # or sonar, sonar-reasoning-pro, ...
+export OPENAI_MODEL=gpt-5.6-sol        # or gpt-5.6-terra (cheaper), gpt-5.6-luna, ...
+export OPENAI_STYLE_MODEL=             # optional: if set, styling becomes a 2nd call
+export OPENAI_BASE_URL=https://api.openai.com/v1        # override if needed
+export PERPLEXITY_BASE_URL=https://api.perplexity.ai    # override if needed
+```
+
 Then:
 
 ```bash
-python pipeline.py "When does Tencent go ex-dividend this year?"
+python pipeline.py --check                                   # test keys + model availability
+python pipeline.py "When is Tencent ex-dividend?" --dry-run  # show prompts, no API calls
+python pipeline.py "When is Tencent ex-dividend?"            # draft an answer
 python pipeline.py "Hong Kong stamp duty" --mode questions   # generate questions instead
 python pipeline.py --qid 3                                    # draft a reply to a saved question
 python pipeline.py --qid 3 --save                             # ...and store it as the answer
@@ -81,9 +100,15 @@ python pipeline.py "..." --verbose                            # show each stage'
 ```
 
 - **Your voice** lives in `style.md` next to the script — paste real samples
-  of your own writing there and stage 3 will mimic them.
-- **Swap models** by editing the constants at the top of `pipeline.py`
-  (`RESEARCH_MODEL` / `REASONING_MODEL` / `STYLE_MODEL`).
+  of your own writing there and stage 2 will mimic them.
+- **Sources stay honest**: Perplexity's citations are captured as structured
+  data and the `Sources:` block is built in code and appended *after* the
+  writing model runs — the model is told to emit no URLs, so it can't invent
+  or alter a reference.
+- **Swap models** with the environment variables above — no code edits.
+- **`--check`** confirms connectivity and that your chosen models exist
+  before you spend anything; **`--dry-run`** prints the exact prompts and
+  models with zero API calls.
 - No pip installs — it uses only the Python standard library.
 
 ## Running the tests

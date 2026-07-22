@@ -1,8 +1,8 @@
 # My writing style
 
 Paste a few real samples of your own writing below — messages, emails, or
-answers you've actually sent. Stage 3 of the pipeline reads this file and
-mimics your voice, so the more (and the more varied) the better.
+answers you've actually sent. The writing stage of the pipeline reads this
+file and mimics your voice, so the more (and the more varied) the better.
 
 Delete these placeholder examples once you've added your own.
 

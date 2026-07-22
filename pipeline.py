@@ -1,43 +1,54 @@
 #!/usr/bin/env python3
-"""Vivian's answer pipeline — a three-stage LLM assembly line.
+"""Vivian's answer pipeline — a two-stage LLM assembly line.
 
     [ question / topic ]
             │
             ▼
-    1. Perplexity (Sonar)   ── fetches live, cited, up-to-date facts
-            │
-            ▼
-    2. OpenAI o3-mini/o1    ── reasons hard, stress-tests with edge cases
-            │
-            ▼
-    3. OpenAI GPT-4o        ── rewrites it in Vivian's own voice
-            │
-            ▼
-    [ final answer / questions ]
+    1. Perplexity Sonar   ── live web research
+            │   ├─ facts (prose)  ──────────────┐
+            │   └─ sources (structured list) ────┼─►  held aside by code;
+            │                                     │    NEVER sent back through
+            ▼                                     │    an LLM to be edited
+    2. OpenAI GPT-5.6      ── reasons over the    │
+            │   facts AND writes the final        │
+            │   answer in Vivian's voice          │
+            │   (told to output no URLs)          │
+            ▼                                      │
+    [ final answer ]  ◄──── code appends ─────────┘
+         + [ Sources ]  (verbatim from stage 1)
 
-Self-contained: standard library only (uses urllib for HTTP), no pip installs.
+Why two stages? Current OpenAI GPT-5.6 models are *unified* — one model
+reasons rigorously AND writes well — so a separate "reasoning" and "style"
+model is no longer needed. (Set OPENAI_STYLE_MODEL to split them back into
+two calls if you ever want to.)
 
-Usage:
+Self-contained: standard library only (urllib for HTTP), no pip installs.
 
+Everything is configured through environment variables — nothing is
+hard-coded:
+
+    # --- secrets ---
     export PERPLEXITY_API_KEY=pplx-...
     export OPENAI_API_KEY=sk-...
 
-    # Draft an answer to a question (default mode):
-    python pipeline.py "When does Tencent go ex-dividend this year?"
+    # --- model choices (these are the defaults; override any of them) ---
+    export PERPLEXITY_MODEL=sonar-pro        # or sonar, sonar-reasoning-pro, ...
+    export OPENAI_MODEL=gpt-5.6-sol          # or gpt-5.6-terra, gpt-5.6-luna, ...
+    export OPENAI_STYLE_MODEL=               # optional: if set, style is a 2nd call
 
-    # Generate sharp questions about a topic instead:
-    python pipeline.py "Hong Kong stamp duty on stock trades" --mode questions
+    # --- endpoint overrides (rarely needed) ---
+    export OPENAI_BASE_URL=https://api.openai.com/v1
+    export PERPLEXITY_BASE_URL=https://api.perplexity.ai
 
-    # Pull a saved question from the question bank and draft a reply:
-    python pipeline.py --qid 3
-    python pipeline.py --qid 3 --save        # also store the draft as the answer
+Usage:
 
-    # See each stage's intermediate output:
-    python pipeline.py "..." --verbose
-
-Your writing style lives in style.md next to this file (optional but
-recommended) — the more samples of your own writing you paste there, the
-more stage 3 sounds like you.
+    python pipeline.py --check                       # connectivity + model availability
+    python pipeline.py "When is Tencent ex-dividend?" --dry-run   # show prompts, no calls
+    python pipeline.py "When is Tencent ex-dividend?"             # draft an answer
+    python pipeline.py "HK stamp duty" --mode questions           # generate questions
+    python pipeline.py --qid 3                        # draft a reply to a saved question
+    python pipeline.py --qid 3 --save                 # ...and store it as the answer
+    python pipeline.py "..." --verbose                # show each stage's output
 """
 
 from __future__ import annotations
@@ -51,16 +62,21 @@ import urllib.request
 from pathlib import Path
 
 # ----------------------------------------------------------------------
-# Configuration — swap these model names freely; the logic doesn't change.
+# Configuration — every value comes from the environment, with a current
+# (July 2026) default. Nothing here is hard-coded beyond the fallback.
 # ----------------------------------------------------------------------
-RESEARCH_MODEL = "sonar"       # Perplexity: "sonar" or "sonar-pro"
-REASONING_MODEL = "o3-mini"    # OpenAI: "o3-mini", "o1", "o1-mini", ...
-STYLE_MODEL = "gpt-4o"         # OpenAI
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name) or default
 
-PERPLEXITY_URL = "https://api.perplexity.ai/chat/completions"
-OPENAI_URL = "https://api.openai.com/v1/chat/completions"
 
-REQUEST_TIMEOUT = 120          # seconds per API call
+PERPLEXITY_BASE_URL = _env("PERPLEXITY_BASE_URL", "https://api.perplexity.ai")
+OPENAI_BASE_URL = _env("OPENAI_BASE_URL", "https://api.openai.com/v1")
+
+RESEARCH_MODEL = _env("PERPLEXITY_MODEL", "sonar-pro")
+REASONING_MODEL = _env("OPENAI_MODEL", "gpt-5.6-sol")
+STYLE_MODEL = _env("OPENAI_STYLE_MODEL")  # empty => single unified stage-2 call
+
+REQUEST_TIMEOUT = 180          # seconds per API call
 STYLE_FILE = Path(__file__).with_name("style.md")
 
 
@@ -69,31 +85,25 @@ class PipelineError(RuntimeError):
 
 
 # ----------------------------------------------------------------------
-# Tiny HTTP helper (OpenAI-compatible chat completions, used by both APIs)
+# HTTP helpers (both providers speak the OpenAI-compatible protocol)
 # ----------------------------------------------------------------------
-def _chat(url: str, api_key: str, payload: dict) -> dict:
-    """POST an OpenAI-style chat-completions request and return the JSON."""
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
+def _request(method: str, url: str, api_key: str,
+             payload: dict | None = None) -> tuple[int, str]:
+    """Make one HTTP request. Returns (status_code, body_text).
+
+    HTTP error *statuses* (401/404/...) are returned, not raised, so callers
+    like --check can inspect them. Only genuine network failures raise.
+    """
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Authorization": f"Bearer {api_key}"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", "replace")
-        msg = body
-        try:  # surface the provider's own error message when there is one
-            msg = json.loads(body)["error"]["message"]
-        except Exception:
-            pass
-        raise PipelineError(f"API error ({exc.code}) from {url}:\n  {msg}") from exc
+        return exc.code, exc.read().decode("utf-8", "replace")
     except urllib.error.URLError as exc:
         raise PipelineError(
             f"Could not reach {url}: {exc.reason}. "
@@ -101,8 +111,20 @@ def _chat(url: str, api_key: str, payload: dict) -> dict:
         ) from exc
 
 
+def _chat(base_url: str, api_key: str, payload: dict) -> dict:
+    """POST a chat-completions request; raise on any non-2xx status."""
+    code, body = _request("POST", base_url + "/chat/completions", api_key, payload)
+    if code // 100 != 2:
+        msg = body
+        try:
+            msg = json.loads(body)["error"]["message"]
+        except Exception:
+            pass
+        raise PipelineError(f"API error ({code}) from {base_url}:\n  {msg}")
+    return json.loads(body)
+
+
 def _content(resp: dict) -> str:
-    """Pull the assistant text out of a chat-completions response."""
     try:
         return resp["choices"][0]["message"]["content"].strip()
     except (KeyError, IndexError, AttributeError) as exc:
@@ -113,19 +135,62 @@ def _require_key(name: str) -> str:
     key = os.environ.get(name)
     if not key:
         raise PipelineError(
-            f"Missing {name}. Set it first, e.g.:\n"
-            f"    export {name}=your-key-here"
+            f"Missing {name}. Set it first, e.g.:\n    export {name}=your-key-here"
         )
     return key
 
 
 # ----------------------------------------------------------------------
-# The three stages
+# Citations are kept structured and separate from any generated prose, so
+# the writing model can never invent or modify a source. (Requirement #6.)
 # ----------------------------------------------------------------------
-def stage1_research(query: str) -> str:
-    """Perplexity Sonar → live, cited facts."""
+def _extract_sources(resp: dict) -> list[dict]:
+    """Pull structured sources out of a Perplexity response.
+
+    Prefers the rich `search_results` (title + url + date); falls back to the
+    plain `citations` URL list. Returns a list of {title, url, date} dicts.
+    """
+    results = resp.get("search_results")
+    if isinstance(results, list) and results:
+        return [
+            {
+                "title": (r.get("title") or "").strip() or None,
+                "url": (r.get("url") or "").strip() or None,
+                "date": (r.get("date") or "").strip() or None,
+            }
+            for r in results if isinstance(r, dict)
+        ]
+    citations = resp.get("citations")
+    if isinstance(citations, list) and citations:
+        return [{"title": None, "url": str(u).strip(), "date": None}
+                for u in citations if u]
+    return []
+
+
+def render_sources(sources: list[dict]) -> str:
+    """Build the human-readable Sources block — in code, never via an LLM."""
+    if not sources:
+        return "Sources: (none returned by the research step)"
+    lines = ["Sources:"]
+    for i, s in enumerate(sources, start=1):
+        title, url, date = s.get("title"), s.get("url"), s.get("date")
+        label = title or url or "(untitled)"
+        bit = f"  [{i}] {label}"
+        if title and url:
+            bit += f" — {url}"
+        if date:
+            bit += f" ({date})"
+        lines.append(bit)
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------
+# Stage 1 — Perplexity research
+# ----------------------------------------------------------------------
+def stage1_research(query: str) -> tuple[str, list[dict]]:
+    """Return (facts_prose, structured_sources)."""
     key = _require_key("PERPLEXITY_API_KEY")
-    resp = _chat(PERPLEXITY_URL, key, {
+    resp = _chat(PERPLEXITY_BASE_URL, key, {
         "model": RESEARCH_MODEL,
         "messages": [
             {"role": "system", "content":
@@ -137,111 +202,237 @@ def stage1_research(query: str) -> str:
             {"role": "user", "content": query},
         ],
     })
-    facts = _content(resp)
-    # Perplexity returns its sources alongside the message; append them so
-    # later stages (and you) can see where the facts came from.
-    citations = resp.get("citations") or []
-    if citations:
-        facts += "\n\nSources:\n" + "\n".join(
-            f"  [{i}] {c}" for i, c in enumerate(citations, start=1)
-        )
-    return facts
+    return _content(resp), _extract_sources(resp)
 
 
-def stage2_analyze(query: str, facts: str, mode: str) -> str:
-    """OpenAI reasoning model → rigorous analysis + edge cases."""
+# ----------------------------------------------------------------------
+# Stage 2 — OpenAI GPT-5.6: reason + write (one unified call by default)
+# ----------------------------------------------------------------------
+_NO_URLS = ("Do NOT include any URLs, links, footnote markers, or a "
+            "'Sources' section — a verified source list is attached "
+            "separately by the program. Never invent a reference.")
+
+
+def _reason_and_write(query: str, facts: str, mode: str,
+                      style_samples: str) -> str:
+    """Single GPT-5.6 call that reasons rigorously, then writes in voice."""
+    key = _require_key("OPENAI_API_KEY")
+    style_block = _style_block(style_samples)
+    if mode == "questions":
+        task = (
+            "Using ONLY the research below, first reason privately about the "
+            "topic — what matters, what's subtle, which edge cases are worth "
+            "probing — then output ONLY a clean list of sharp, non-trivial "
+            "questions in my voice. " + _NO_URLS)
+        body = f"TOPIC:\n{query}\n\nRESEARCH:\n{facts}"
+    else:
+        task = (
+            "Using ONLY the research below, first reason privately and "
+            "rigorously about the correct, complete answer — cover edge cases, "
+            "caveats, and common misconceptions — then output ONLY the final "
+            "answer, written in my voice, ready to send. If something isn't "
+            "supported by the research, say what you'd need to check rather "
+            "than guessing. " + _NO_URLS)
+        body = f"QUESTION:\n{query}\n\nRESEARCH:\n{facts}"
+
+    resp = _chat(OPENAI_BASE_URL, key, {
+        "model": REASONING_MODEL,
+        "messages": [
+            {"role": "system", "content":
+                "You answer as me, in my voice.\n\n" + style_block},
+            {"role": "user", "content": f"{task}\n\n{body}"},
+        ],
+    })
+    return _content(resp)
+
+
+def _reason_only(query: str, facts: str, mode: str) -> str:
+    """Optional split: reasoning pass (no style), used when OPENAI_STYLE_MODEL set."""
     key = _require_key("OPENAI_API_KEY")
     if mode == "questions":
         instruction = (
             "You are a rigorous question designer. Using the research below, "
-            "generate a set of sharp, non-trivial questions about the topic "
-            "that probe real understanding and cover important edge cases. "
-            "For each question, add a short note on what makes it good or which "
-            "edge case it targets. Ignore tone and personal style for now."
-        )
+            "produce sharp, non-trivial questions covering important edge cases, "
+            "each with a one-line note on what it targets. Ignore tone/style. "
+            + _NO_URLS)
         body = f"TOPIC:\n{query}\n\nRESEARCH:\n{facts}"
-    else:  # "answer"
+    else:
         instruction = (
-            "You are a rigorous analyst. Using ONLY the research below (and "
-            "explicitly noting any gaps), work out how to answer the question "
-            "completely and correctly. Produce a structured brief:\n"
-            "  1. The core answer.\n"
-            "  2. Key supporting facts.\n"
-            "  3. Edge cases, caveats, and common misconceptions.\n"
-            "  4. Anything to double-check before relying on this.\n"
-            "Ignore tone and personal style for now."
-        )
+            "You are a rigorous analyst. Using ONLY the research below (noting "
+            "gaps), produce a structured brief: 1) core answer, 2) key facts, "
+            "3) edge cases & caveats, 4) what to double-check. Ignore tone/style. "
+            + _NO_URLS)
         body = f"QUESTION:\n{query}\n\nRESEARCH:\n{facts}"
-
-    # Reasoning models (o1/o3) reject a custom temperature and use
-    # max_completion_tokens, so we keep the payload minimal here.
-    resp = _chat(OPENAI_URL, key, {
+    resp = _chat(OPENAI_BASE_URL, key, {
         "model": REASONING_MODEL,
         "messages": [{"role": "user", "content": f"{instruction}\n\n{body}"}],
     })
     return _content(resp)
 
 
-def stage3_style(analysis: str, mode: str, style_samples: str) -> str:
-    """OpenAI GPT-4o → rewrite in Vivian's voice."""
+def _style_only(analysis: str, mode: str, style_samples: str) -> str:
+    """Optional split: styling pass on OPENAI_STYLE_MODEL."""
     key = _require_key("OPENAI_API_KEY")
-    if style_samples.strip():
-        style_block = (
-            "Match these samples of my writing exactly — my vocabulary, "
-            "sentence length, level of formality, punctuation habits, and any "
-            "signature phrases:\n\n=== MY WRITING SAMPLES ===\n"
-            f"{style_samples.strip()}\n=== END SAMPLES ==="
-        )
-    else:
-        style_block = (
-            "No writing samples were provided, so use a warm, clear, concise "
-            "voice — friendly but precise."
-        )
-
     if mode == "questions":
         task = ("Rewrite the following as a clean, final list of questions in "
-                "my voice. Keep them sharp; drop the design notes.")
+                "my voice; drop the design notes. " + _NO_URLS)
     else:
-        task = ("Rewrite the following into a final answer I can send as-is, "
-                "in my voice. Keep it accurate and self-contained; don't invent "
-                "anything that isn't supported above.")
-
-    resp = _chat(OPENAI_URL, key, {
+        task = ("Rewrite the following into a final answer I can send as-is, in "
+                "my voice; keep it accurate and self-contained. " + _NO_URLS)
+    resp = _chat(OPENAI_BASE_URL, key, {
         "model": STYLE_MODEL,
-        "temperature": 0.7,
         "messages": [
             {"role": "system", "content":
                 "You rewrite content in the user's personal voice. You never "
-                "add new facts — you only re-express what you are given.\n\n"
-                + style_block},
+                "add new facts.\n\n" + _style_block(style_samples)},
             {"role": "user", "content": f"{task}\n\n{analysis}"},
         ],
     })
     return _content(resp)
 
 
+def _style_block(style_samples: str) -> str:
+    if style_samples.strip():
+        return ("Match these samples of my writing exactly — vocabulary, "
+                "sentence length, formality, punctuation habits, signature "
+                "phrases:\n\n=== MY WRITING SAMPLES ===\n"
+                f"{style_samples.strip()}\n=== END SAMPLES ===")
+    return ("No writing samples were provided, so use a warm, clear, concise "
+            "voice — friendly but precise.")
+
+
+# ----------------------------------------------------------------------
+# Orchestration
+# ----------------------------------------------------------------------
 def run_pipeline(query: str, mode: str = "answer", *,
                  verbose: bool = False) -> str:
-    """Run all three stages and return the final text."""
     style_samples = STYLE_FILE.read_text(encoding="utf-8") if STYLE_FILE.exists() else ""
 
     def note(label: str) -> None:
         if verbose:
             print(f"\n{'─' * 60}\n{label}\n{'─' * 60}", file=sys.stderr)
 
-    note("Stage 1 · Perplexity Sonar — researching…")
-    facts = stage1_research(query)
+    note(f"Stage 1 · Perplexity {RESEARCH_MODEL} — researching…")
+    facts, sources = stage1_research(query)
     if verbose:
         print(facts, file=sys.stderr)
+        print("\n" + render_sources(sources), file=sys.stderr)
 
-    note(f"Stage 2 · {REASONING_MODEL} — analysing ({mode})…")
-    analysis = stage2_analyze(query, facts, mode)
-    if verbose:
-        print(analysis, file=sys.stderr)
+    if STYLE_MODEL:  # optional two-call split, same or different model
+        note(f"Stage 2a · {REASONING_MODEL} — reasoning ({mode})…")
+        analysis = _reason_only(query, facts, mode)
+        if verbose:
+            print(analysis, file=sys.stderr)
+        note(f"Stage 2b · {STYLE_MODEL} — writing in your voice…")
+        prose = _style_only(analysis, mode, style_samples)
+    else:            # default: one unified reason+write call
+        note(f"Stage 2 · {REASONING_MODEL} — reasoning + writing ({mode})…")
+        prose = _reason_and_write(query, facts, mode, style_samples)
 
-    note(f"Stage 3 · {STYLE_MODEL} — putting it in your voice…")
-    final = stage3_style(analysis, mode, style_samples)
-    return final
+    # Sources are appended here, in code, from stage 1's structured data —
+    # the writing model never produced them and cannot have altered them.
+    return f"{prose}\n\n{render_sources(sources)}"
+
+
+def dry_run(query: str, mode: str) -> None:
+    """Print the models and prompts that WOULD be used. No API calls, no cost."""
+    style_samples = STYLE_FILE.read_text(encoding="utf-8") if STYLE_FILE.exists() else ""
+    split = f"{REASONING_MODEL} → {STYLE_MODEL}" if STYLE_MODEL else f"{REASONING_MODEL} (unified)"
+    print("DRY RUN — no API calls will be made.\n")
+    print(f"Mode:            {mode}")
+    print(f"Stage 1 model:   {RESEARCH_MODEL}   @ {PERPLEXITY_BASE_URL}")
+    print(f"Stage 2 model:   {split}   @ {OPENAI_BASE_URL}")
+    print(f"Style file:      {STYLE_FILE}  ({'loaded' if style_samples.strip() else 'empty/default voice'})")
+    print("\n--- Stage 1 prompt (research) ---")
+    print(f"[system] meticulous research assistant …\n[user] {query}")
+    print("\n--- Stage 2 prompt (reason + write) ---")
+    facts_placeholder = "<facts + sources returned by stage 1 go here>"
+    if STYLE_MODEL:
+        print(f"2a [user] rigorous analyst … {_NO_URLS}\n     {facts_placeholder}")
+        print(f"2b [system] rewrite in my voice …\n2b [user] <stage-2a brief>")
+    else:
+        print(f"[system] answer as me, in my voice … (style.md)\n"
+              f"[user] reason privately then write final {mode} … {_NO_URLS}\n"
+              f"       {facts_placeholder}")
+    print("\nSources will be appended verbatim from stage 1 — not generated by the model.")
+
+
+# ----------------------------------------------------------------------
+# Connectivity + model-availability check (Requirement #5). No paid calls.
+# ----------------------------------------------------------------------
+def _check_openai() -> bool:
+    key = os.environ.get("OPENAI_API_KEY")
+    if not key:
+        print("  ✗ OPENAI_API_KEY not set")
+        return False
+    try:
+        code, body = _request("GET", OPENAI_BASE_URL + "/models", key)
+    except PipelineError as exc:
+        print(f"  ✗ {exc}")
+        return False
+    if code == 401:
+        print("  ✗ OpenAI key rejected (401) — check the key")
+        return False
+    if code // 100 != 2:
+        print(f"  ✗ OpenAI /models returned {code}")
+        return False
+    try:
+        ids = {m["id"] for m in json.loads(body).get("data", [])}
+    except Exception:
+        print("  ✗ Could not parse OpenAI /models response")
+        return False
+    print(f"  ✓ OpenAI reachable, key valid ({len(ids)} models available)")
+    ok = True
+    wanted = [("OPENAI_MODEL", REASONING_MODEL)]
+    if STYLE_MODEL:
+        wanted.append(("OPENAI_STYLE_MODEL", STYLE_MODEL))
+    for label, model in wanted:
+        if model in ids:
+            print(f"  ✓ {label}={model} is available")
+        else:
+            print(f"  ✗ {label}={model} NOT in your available models")
+            ok = False
+    return ok
+
+
+def _check_perplexity() -> bool:
+    key = os.environ.get("PERPLEXITY_API_KEY")
+    if not key:
+        print("  ✗ PERPLEXITY_API_KEY not set")
+        return False
+    # Perplexity has no free model-list endpoint; probe /models to confirm
+    # reachability + that the key is accepted, without making a paid query.
+    try:
+        code, _ = _request("GET", PERPLEXITY_BASE_URL + "/models", key)
+    except PipelineError as exc:
+        print(f"  ✗ {exc}")
+        return False
+    if code == 401:
+        print("  ✗ Perplexity key rejected (401) — check the key")
+        return False
+    if code in (200, 400, 404, 405):
+        # 200 = it does list; 400/404/405 = reachable + key accepted, just no
+        # free listing. Either way we're connected and authorised.
+        print(f"  ✓ Perplexity reachable, key accepted (HTTP {code})")
+        print(f"  • PERPLEXITY_MODEL={RESEARCH_MODEL} — validated on first real "
+              "query (no free model list to check against)")
+        return True
+    print(f"  ✗ Perplexity /models returned {code}")
+    return False
+
+
+def cmd_check() -> int:
+    print("Checking API connectivity and model availability…\n")
+    print("Perplexity (stage 1 — research):")
+    ppx = _check_perplexity()
+    print("\nOpenAI (stage 2 — reasoning + writing):")
+    oai = _check_openai()
+    print()
+    if ppx and oai:
+        print("All good — the pipeline is ready to run.")
+        return 0
+    print("Some checks failed — fix the above before running the pipeline.")
+    return 1
 
 
 # ----------------------------------------------------------------------
@@ -250,15 +441,17 @@ def run_pipeline(query: str, mode: str = "answer", *,
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="pipeline",
-        description="Research → reason → rewrite: a three-stage answer pipeline.",
+        description="Research → reason+write: a two-stage answer pipeline.",
     )
-    src = p.add_mutually_exclusive_group(required=True)
-    src.add_argument("query", nargs="?", help="the question or topic")
-    src.add_argument("--qid", type=int,
-                     help="pull the question with this id from the question bank")
-
+    p.add_argument("query", nargs="?", help="the question or topic")
+    p.add_argument("--qid", type=int,
+                   help="pull the question with this id from the question bank")
     p.add_argument("--mode", choices=("answer", "questions"), default="answer",
                    help="draft an answer (default) or generate questions")
+    p.add_argument("--check", action="store_true",
+                   help="test API connectivity + model availability, then exit")
+    p.add_argument("--dry-run", action="store_true",
+                   help="print the models and prompts that would be used; no API calls")
     p.add_argument("--verbose", action="store_true",
                    help="print each stage's intermediate output to stderr")
     p.add_argument("--save", action="store_true",
@@ -267,26 +460,46 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _load_question_from_bank(qid: int, db: str | None):
+    try:
+        from qbank import QuestionBank
+    except ImportError:
+        raise PipelineError("Could not import qbank.py (must sit next to this file).")
+    bank = QuestionBank(db_path=db)
+    row = bank.get(qid)
+    if row is None:
+        bank.close()
+        raise PipelineError(f"No question #{qid} in the bank.")
+    return bank, row["question"]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.check:
+        return cmd_check()
 
     bank = None
     query = args.query
     if args.qid is not None:
         try:
-            from qbank import QuestionBank
-        except ImportError:
-            print("Could not import qbank.py (must sit next to this file).",
-                  file=sys.stderr)
-            return 2
-        bank = QuestionBank(db_path=args.db)
-        row = bank.get(args.qid)
-        if row is None:
-            print(f"No question #{args.qid} in the bank.", file=sys.stderr)
-            bank.close()
+            bank, query = _load_question_from_bank(args.qid, args.db)
+        except PipelineError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
             return 1
-        query = row["question"]
         print(f"Question #{args.qid}: {query}\n", file=sys.stderr)
+    if not query:
+        print("Nothing to do: give a question/topic, or --qid N, or --check.",
+              file=sys.stderr)
+        if bank:
+            bank.close()
+        return 2
+
+    if args.dry_run:
+        dry_run(query, args.mode)
+        if bank:
+            bank.close()
+        return 0
 
     try:
         final = run_pipeline(query, mode=args.mode, verbose=args.verbose)
