@@ -67,7 +67,9 @@ it in your voice:
 
 Why two stages? Current OpenAI GPT-5.6 models are *unified* — one model
 reasons rigorously **and** writes well — so a separate "reasoning" and
-"style" model is no longer needed.
+"style" model is no longer needed. The OpenAI stage uses the current
+**Responses API** (`POST /v1/responses`); Perplexity is called through its
+OpenAI-compatible Chat Completions endpoint.
 
 It needs two paid API keys:
 
@@ -81,16 +83,23 @@ defaults — override any of them, nothing is hard-coded):
 
 ```bash
 export PERPLEXITY_MODEL=sonar-pro      # or sonar, sonar-reasoning-pro, ...
-export OPENAI_MODEL=gpt-5.6-sol        # or gpt-5.6-terra (cheaper), gpt-5.6-luna, ...
+export OPENAI_MODEL=gpt-5.6-terra      # balanced default; gpt-5.6-sol for hard questions
 export OPENAI_STYLE_MODEL=             # optional: if set, styling becomes a 2nd call
 export OPENAI_BASE_URL=https://api.openai.com/v1        # override if needed
 export PERPLEXITY_BASE_URL=https://api.perplexity.ai    # override if needed
 ```
 
+`gpt-5.6-terra` is the balanced everyday default. For a hard question, bump
+to the frontier model just for that run — no need to change the env var:
+
+```bash
+python pipeline.py "a genuinely tricky question" --model gpt-5.6-sol
+```
+
 Then:
 
 ```bash
-python pipeline.py --check                                   # test keys + model availability
+python pipeline.py --check                                   # credentials, reachability + models
 python pipeline.py "When is Tencent ex-dividend?" --dry-run  # show prompts, no API calls
 python pipeline.py "When is Tencent ex-dividend?"            # draft an answer
 python pipeline.py "Hong Kong stamp duty" --mode questions   # generate questions instead
@@ -99,6 +108,14 @@ python pipeline.py --qid 3 --save                             # ...and store it 
 python pipeline.py "..." --verbose                            # show each stage's output
 ```
 
+> ⚠️ **Perplexity Agent API migration.** Perplexity's docs note that Sonar
+> Chat Completions is migrating to a new **Agent API**. Pointing
+> `PERPLEXITY_BASE_URL` at that new API is **not** sufficient on its own — the
+> Agent API uses a different request and response format, so `pipeline.py`
+> would need code changes to its stage-1 request building and its
+> citation/response parsing before it works against it. Treat the base-URL
+> override as an escape hatch for compatible endpoints only.
+
 - **Your voice** lives in `style.md` next to the script — paste real samples
   of your own writing there and stage 2 will mimic them.
 - **Sources stay honest**: Perplexity's citations are captured as structured
@@ -106,9 +123,12 @@ python pipeline.py "..." --verbose                            # show each stage'
   writing model runs — the model is told to emit no URLs, so it can't invent
   or alter a reference.
 - **Swap models** with the environment variables above — no code edits.
-- **`--check`** confirms connectivity and that your chosen models exist
-  before you spend anything; **`--dry-run`** prints the exact prompts and
-  models with zero API calls.
+- **`--check`** confirms credentials and reachability for both providers and,
+  for OpenAI, that your chosen model actually exists (via the free
+  `GET /v1/models`). Perplexity has no free model-list endpoint, so `--check`
+  only verifies its key + reachability — the model name is validated on the
+  first real query. **`--dry-run`** prints the exact prompts and models with
+  zero API calls.
 - No pip installs — it uses only the Python standard library.
 
 ## Running the tests
